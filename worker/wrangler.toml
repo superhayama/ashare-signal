@@ -2,8 +2,16 @@ name = "ashare-signal"
 main = "worker.js"
 compatibility_date = "2024-01-01"
 account_id = "4b84bbac9de169337036f62fdd58117d"
+workers_dev = true
 
-# 北京时间 14:25 / 14:30 / 14:35 = UTC 06:25 / 06:30 / 06:35
-# 周一到周五（UTC 的 1-5 对应北京同一周的周一到周五，因为北京 14:25 时 UTC 还是同一天早上）
+# cron 全部用 UTC，北京时间 = UTC + 8
+# Cloudflare 免费版每个账户最多 5 个 cron 触发器，所以合并成 3 条：
+#   "41,45 6 * * 1-5"  北京 14:41（主）+ 14:45（兜底）
+#   "10 7 * * 1-5"     北京 15:10 归档涨停家数
+#   "20 1 * * 1-5"     北京 09:20 卖出提醒
 [triggers]
-crons = ["25,30,35 6 * * 1-5"]
+crons = ["41,45 6 * * 1-5", "10 7 * * 1-5", "20 1 * * 1-5"]
+
+[[kv_namespaces]]
+binding = "ASHARE"
+id = "97eaa818732340e2ae8a3cf8ed1840e5"
