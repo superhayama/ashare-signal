@@ -56,6 +56,15 @@ function cnDate(offsetDays = 0) {
   return new Date(t).toISOString().slice(0, 10);
 }
 
+// 把 UTC 时间戳转成北京时间的 "HH:MM"
+function cnHM(iso) {
+  const t = new Date(iso).getTime() + 8 * 3600 * 1000;
+  return new Date(t).toISOString().slice(11, 16);
+}
+
+// 正式窗口开始（北京时间）。早于这个时间的运行视为盘中测试，不算数。
+const WINDOW_START = '14:20';
+
 // 上一个工作日（跳过周末）
 function prevWorkday() {
   for (let i = 1; i <= 5; i++) {
@@ -106,11 +115,22 @@ async function hasRunToday(env) {
   const j = await fetchRuns(env);
   if (!j) return { ok: false, reason: 'api异常' };
   const today = cnDate(0);
-  const hit = (j.workflow_runs || []).find(x =>
-    x.created_at.startsWith(today) &&
-    (x.status === 'in_progress' || x.status === 'queued' ||
-      (x.status === 'completed' && x.conclusion === 'success')));
-  return { ok: !!hit, reason: hit ? `${hit.status}/${hit.conclusion} #${hit.run_number}` : 'none' };
+  // 只认「正式窗口开始之后」的运行。
+  // 盘中手动触发的测试运行（如 09:48）不算，否则会误判成今天已经跑过，
+  // 导致 14:25 不触发，14:41 拿不到正式信号。
+  const hit = (j.workflow_runs || []).find(x => {
+    if (!x.created_at.startsWith(today)) return false;
+    if (cnHM(x.created_at) < WINDOW_START) return false;
+    return x.status === 'in_progress' || x.status === 'queued' ||
+      (x.status === 'completed' && x.conclusion === 'success');
+  });
+  const skipped = (j.workflow_runs || [])
+    .filter(x => x.created_at.startsWith(today) && cnHM(x.created_at) < WINDOW_START).length;
+  return {
+    ok: !!hit,
+    reason: hit ? `${hit.status}/${hit.conclusion} #${hit.run_number}`
+      : (skipped ? `无窗口内运行（已忽略 ${skipped} 次盘中测试）` : 'none'),
+  };
 }
 
 async function trigger(env) {
@@ -120,7 +140,7 @@ async function trigger(env) {
   return `trigger ${r.status} ${(await r.text()).slice(0, 100)}`;
 }
 
-async function run(env) {
+async function run(env, doHealth) {
   const now = new Date();
   const cn = new Date(now.getTime() + 8 * 3600 * 1000);
   const dow = cn.getUTCDay();
@@ -131,8 +151,9 @@ async function run(env) {
 
   const lines = [];
 
-  // 健康检查只在每天第一次触发时做（:25 那一次）
-  if (min === 25 || (min > 25 && min < 30)) {
+  // 健康检查只在定时触发、且是当天第一次（:25 那一批）时做。
+  // 手动 fetch 调用不做，避免每次点一下都推一条告警。
+  if (doHealth && min >= 25 && min < 30) {
     lines.push(await healthCheck(env));
   }
 
@@ -140,7 +161,7 @@ async function run(env) {
   if (h.ok) {
     lines.push(`[${ts}] 今天已有任务 ${h.reason}，跳过触发`);
   } else {
-    lines.push(`[${ts}] 今日无任务 -> ${await trigger(env)}`);
+    lines.push(`[${ts}] 今日无任务（${h.reason}）-> ${await trigger(env)}`);
   }
 
   return lines.join('\n');
@@ -148,7 +169,7 @@ async function run(env) {
 
 export default {
   async scheduled(event, env, ctx) {
-    console.log(await run(env));
+    console.log(await run(env, true));
   },
   async fetch(request, env) {
     let out;
@@ -157,7 +178,7 @@ export default {
       if (u.searchParams.get('health') === '1') {
         out = await healthCheck(env);
       } else {
-        out = await run(env);
+        out = await run(env, false);
       }
     } catch (e) {
       out = 'error: ' + e.message;
