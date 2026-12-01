@@ -1,0 +1,9 @@
+name = "ashare-signal"
+main = "worker.js"
+compatibility_date = "2024-01-01"
+account_id = "4b84bbac9de169337036f62fdd58117d"
+
+# 北京时间 14:25 / 14:30 / 14:35 = UTC 06:25 / 06:30 / 06:35
+# 周一到周五（UTC 的 1-5 对应北京同一周的周一到周五，因为北京 14:25 时 UTC 还是同一天早上）
+[triggers]
+crons = ["25,30,35 6 * * 1-5"]
