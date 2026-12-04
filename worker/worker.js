@@ -391,6 +391,53 @@ async function runSell(env) {
   return txt;
 }
 
+// ---------- 时间感知的统一入口 ----------
+// 任何时刻调用都可以：自己判断该干什么，幂等，重复调用无副作用。
+// 这样外部定时器（UptimeRobot / cron-job.org / 本地任务）每 5 分钟叫一次就行，
+// 不再依赖 Cloudflare cron 准时触发。
+async function tick(env, force = false) {
+  if (isWeekend()) return '周末跳过';
+  const m = new Date().getUTCHours() * 60 + new Date().getUTCMinutes();
+  const out = [];
+
+  // 信号窗口：北京 14:35-14:52（UTC 395-412）
+  if (m >= 395 && m <= 412) {
+    const r = await runSignal(env, force);
+    out.push('signal: ' + r.split('\n')[0].slice(0, 60));
+  }
+  // 归档窗口：北京 15:05-15:25（UTC 425-445）
+  else if (m >= 425 && m <= 445) {
+    const today = cnDateStr();
+    const done = await env.ASHARE.get('lu:' + today);
+    if (!done) out.push('archive: ' + await runArchive(env));
+    else out.push('archive: 已有(' + done + ')');
+  }
+  // 早盘窗口：北京 09:15-09:32（UTC 75-92）
+  else if (m >= 75 && m <= 92) {
+    const a = await runSettle(env);
+    const b = await runSell(env);
+    out.push('settle: ' + a.split('\n')[0].slice(0, 50));
+    out.push('sell: ' + b.split('\n')[0].slice(0, 50));
+  }
+  // 收盘后自检：北京 15:30（UTC 450-460）—— 今天没信号就告警
+  else if (m >= 450 && m <= 470) {
+    const today = cnDateStr();
+    const lr = await env.ASHARE.get('lastrun:' + today);
+    if (!lr) {
+      const msg = '【A股系统告警】\n\n今天（' + today + '）到 15:30 仍无信号记录。\n'
+        + '可能原因：cron 未触发 / Worker 异常 / 数据源故障\n'
+        + '检查：https://ashare-signal.ethalert3957.workers.dev/diag';
+      await push(env, 'A股系统告警', msg);
+      out.push('ALERT: 今日无信号，已告警');
+    } else {
+      out.push('ok: 今日 ' + lr);
+    }
+  } else {
+    out.push('UTC ' + m + ' 分，不在任何处理窗口');
+  }
+  return out.join('\n');
+}
+
 // ---------- 入口 ----------
 export default {
   async scheduled(event, env, ctx) {
@@ -398,9 +445,9 @@ export default {
     let out = '';
     try {
       if (isWeekend()) out = '[' + fmtTime() + '] 周末跳过';
-      else if (m >= 400 && m <= 410) out = await runSignal(env);
-      else if (m >= 429 && m <= 435) out = await runArchive(env);
-      else if (m >= 78 && m <= 84) {
+      else if (m >= 395 && m <= 412) out = await runSignal(env);
+      else if (m >= 425 && m <= 445) out = await runArchive(env);
+      else if (m >= 75 && m <= 92) {
         const a = await runSettle(env);
         const b = await runSell(env);
         out = a + ' | ' + b;
@@ -417,7 +464,11 @@ export default {
     const p = u.pathname;
     let out = '';
     try {
-      if (p === '/signal') out = await runSignal(env, u.searchParams.get('force') === '1');
+      if (p === '/tick') {
+        // 外部定时器每 5 分钟调一次，自己判断该干什么
+        out = await tick(env, u.searchParams.get('force') === '1');
+      }
+      else if (p === '/signal') out = await runSignal(env, u.searchParams.get('force') === '1');
       else if (p === '/now') {
         const { tc, pool } = await fetchPool();
         const hist = await history(env, 60);
