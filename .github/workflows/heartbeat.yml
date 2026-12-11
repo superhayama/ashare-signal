@@ -1,0 +1,46 @@
+name: 心跳唤醒
+
+# 第二触发源：GitHub Actions 定时唤醒 Cloudflare Worker
+# 解决 Cloudflare 自己的 cron 偶发整天不触发（12-04、12-11 各漏一次）
+#
+# GitHub 的 schedule 有几分钟延迟，所以提前 15 分钟启动，
+# 然后每分钟调一次 Worker 的 /tick，持续 25 分钟。
+# Worker 自己判断当前时间该干什么，重复调用无副作用。
+
+on:
+  schedule:
+    # 信号窗口：北京 14:25 = UTC 06:25，提前 16 分钟
+    - cron: '25 6 * * 1-5'
+    # 归档窗口：北京 15:00 = UTC 07:00
+    - cron: '0 7 * * 1-5'
+    # 早盘窗口：北京 09:10 = UTC 01:10
+    - cron: '10 1 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: '持续多少分钟'
+        default: '5'
+
+jobs:
+  heartbeat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: 每分钟唤醒 Worker
+        run: |
+          MINS=${{ github.event.inputs.minutes || 25 }}
+          echo "开始心跳，持续 ${MINS} 分钟"
+          echo "北京时间：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')"
+
+          for i in $(seq 1 $MINS); do
+            TS=$(TZ=Asia/Shanghai date '+%H:%M:%S')
+            RESP=$(curl -s --max-time 20 "https://ashare-signal.ethalert3957.workers.dev/tick" || echo "FAIL")
+            echo "[$TS] 第 $i 次: $RESP"
+            # 如果 Worker 返回周末跳过，提前结束
+            if echo "$RESP" | grep -q "周末跳过"; then
+              echo "周末，结束"
+              break
+            fi
+            sleep 60
+          done
+          echo "心跳结束"
