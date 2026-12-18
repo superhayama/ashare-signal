@@ -340,6 +340,11 @@ async function runArchive(env) {
 async function runSettle(env) {
   const today = cnDateStr();
   const prev = prevWorkday(today);
+  const pre = await env.ASHARE.get('settle:' + prev);
+  if (pre) {
+    const old = JSON.parse(pre);
+    return '[' + fmtTime() + '] 昨日(' + prev + ')已结算：' + old.n + '只 平均' + old.avg + '%';
+  }
   const raw = await env.ASHARE.get('sig:' + prev);
   if (!raw) return '[' + fmtTime() + '] 昨日(' + prev + ')无信号记录';
   const s = JSON.parse(raw);
@@ -387,8 +392,15 @@ async function runSell(env) {
   L.push('不成交的 9:30 后市价清');
   L.push('不看盘、不等反弹、不留到收盘');
   const txt = L.join('\n');
-  await push(env, 'A股卖出提醒', txt);
-  return txt;
+  const pr = await push(env, 'A股卖出提醒', txt);
+  if (String(pr).startsWith('200')) {
+    // 推送成功后清掉持仓记录，避免下个交易日重复提醒
+    await env.ASHARE.delete('pos:latest');
+    await env.ASHARE.put('sell_remind:' + today, JSON.stringify({ date: pos.date, sent: fmtTime() }), { expirationTtl: 86400 * 30 });
+  } else {
+    await env.ASHARE.put('sell_fail:' + today, String(pr), { expirationTtl: 86400 * 7 });
+  }
+  return txt + ' | push:' + pr;
 }
 
 // ---------- 时间感知的统一入口 ----------
@@ -424,11 +436,20 @@ async function tick(env, force = false) {
     const today = cnDateStr();
     const lr = await env.ASHARE.get('lastrun:' + today);
     if (!lr) {
-      const msg = '【A股系统告警】\n\n今天（' + today + '）到 15:30 仍无信号记录。\n'
-        + '可能原因：cron 未触发 / Worker 异常 / 数据源故障\n'
-        + '检查：https://ashare-signal.ethalert3957.workers.dev/diag';
-      await push(env, 'A股系统告警', msg);
-      out.push('ALERT: 今日无信号，已告警');
+      const sentKey = 'alert_sent:' + today;
+      const already = await env.ASHARE.get(sentKey);
+      if (!already) {
+        const msg = '【A股系统告警】\n\n今天（' + today + '）到 15:30 仍无信号记录。\n'
+          + '可能原因：cron 未触发 / Worker 异常 / 数据源故障\n'
+          + '检查：https://ashare-signal.ethalert3957.workers.dev/diag';
+        const pr = await push(env, 'A股系统告警', msg);
+        if (String(pr).startsWith('200')) {
+          await env.ASHARE.put(sentKey, '1', { expirationTtl: 86400 * 7 });
+        }
+        out.push('ALERT: 今日无信号，已告警');
+      } else {
+        out.push('ALERT: 今日已告警过，跳过');
+      }
     } else {
       out.push('ok: 今日 ' + lr);
     }
@@ -441,17 +462,19 @@ async function tick(env, force = false) {
 // ---------- 入口 ----------
 export default {
   async scheduled(event, env, ctx) {
-    const m = new Date().getUTCHours() * 60 + new Date().getUTCMinutes();
     let out = '';
     try {
-      if (isWeekend()) out = '[' + fmtTime() + '] 周末跳过';
-      else if (m >= 395 && m <= 412) out = await runSignal(env);
-      else if (m >= 425 && m <= 445) out = await runArchive(env);
-      else if (m >= 75 && m <= 92) {
-        const a = await runSettle(env);
-        const b = await runSell(env);
-        out = a + ' | ' + b;
-      } else out = '[' + fmtTime() + '] UTC ' + m + ' 分，不在区间';
+      // 每分钟触发一次，tick 自己判断窗口并幂等执行
+      out = await tick(env);
+      const stamp = new Date().toISOString();
+      const prev = await env.ASHARE.get('cron_last');
+      const min = new Date().getUTCMinutes();
+      const actionable = /signal:|archive:|settle:|sell:|ALERT:/.test(out);
+      // 首次必写（便于验证 cron 是否真的在跑），之后每 15 分钟写一次，避免占满 KV 写额度
+      if (!prev || min % 15 === 0 || actionable) {
+        await env.ASHARE.put('cron_last', stamp + ' | ' + out.split('\n')[0].slice(0, 100),
+          { expirationTtl: 86400 * 30 });
+      }
     } catch (e) {
       out = '[' + fmtTime() + '] 错误: ' + e.message;
       try { await push(env, 'A股系统告警', e.message + '\n\n' + (e.stack || '').slice(0, 800)); } catch (_) {}
@@ -467,6 +490,10 @@ export default {
       if (p === '/tick') {
         // 外部定时器每 5 分钟调一次，自己判断该干什么
         out = await tick(env, u.searchParams.get('force') === '1');
+        try {
+          await env.ASHARE.put('tick_last', new Date().toISOString() + ' | ' + out.split('\n')[0].slice(0, 150),
+            { expirationTtl: 86400 * 7 });
+        } catch (_) {}
       }
       else if (p === '/signal') out = await runSignal(env, u.searchParams.get('force') === '1');
       else if (p === '/now') {
@@ -507,6 +534,8 @@ export default {
           today_lu: lu, lastrun: lr,
           signal: sig ? JSON.parse(sig) : null,
           last_settle: st ? JSON.parse(st) : null,
+          cron_last: await env.ASHARE.get('cron_last'),
+          tick_last: await env.ASHARE.get('tick_last'),
           position: pos ? JSON.parse(pos) : null }, null, 1);
       }
       else out = 'A股信号 Worker\n\n/now /signal /settle /archive /sell /diag /status /watch?on=1';
